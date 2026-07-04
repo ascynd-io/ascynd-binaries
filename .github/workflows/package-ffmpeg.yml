@@ -1,0 +1,136 @@
+name: Package ffmpeg release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tag for the new release, e.g. ffmpeg-8.0-1"
+        required: true
+      btbn_tag:
+        description: "BtbN FFmpeg-Builds autobuild tag to pin (leave empty = newest)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Resolve BtbN pinned tag
+        id: btbn
+        run: |
+          set -euo pipefail
+          TAG='${{ inputs.btbn_tag }}'
+          if [ -z "$TAG" ]; then
+            TAG=$(gh api repos/BtbN/FFmpeg-Builds/releases --paginate --jq '.[].tag_name' \
+                  | grep '^autobuild-' | sort -r | head -n1)
+          fi
+          echo "Pinned BtbN tag: $TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Windows - download BtbN build, verify checksum, extract pair
+        run: |
+          set -euo pipefail
+          TAG='${{ steps.btbn.outputs.tag }}'
+          ASSETS=$(gh api "repos/BtbN/FFmpeg-Builds/releases/tags/$TAG" --jq '.assets[].name')
+          # Pinned autobuild tags name assets by git describe, e.g.
+          #   ffmpeg-n8.1.2-21-gce3c09c101-win64-gpl-8.1.zip   (stable branch)
+          #   ffmpeg-N-125444-g6d72600a30-win64-gpl.zip        (master)
+          # Prefer the newest stable-branch build; never the -shared variants.
+          WIN_ASSET=$(echo "$ASSETS" | grep -E '^ffmpeg-n[0-9][^ ]*-win64-gpl-[0-9.]+\.zip$' | grep -v shared | sort -V | tail -n1 || true)
+          if [ -z "$WIN_ASSET" ]; then
+            WIN_ASSET=$(echo "$ASSETS" | grep -E '^ffmpeg-N-[0-9]+-g[0-9a-f]+-win64-gpl\.zip$' | grep -v shared | head -n1)
+          fi
+          echo "Selected Windows asset: $WIN_ASSET"
+          echo "WIN_ASSET=$WIN_ASSET" >> "$GITHUB_ENV"
+
+          curl -fL --retry 3 -o btbn.zip \
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/$TAG/$WIN_ASSET"
+          curl -fL --retry 3 -o btbn-checksums.sha256 \
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/$TAG/checksums.sha256"
+
+          HASH=$(grep -E "[ *]$WIN_ASSET\$" btbn-checksums.sha256 | awk '{print $1}' | head -n1)
+          test -n "$HASH"
+          echo "$HASH  btbn.zip" | sha256sum -c -
+
+          mkdir -p stage/win64
+          unzip -j -o btbn.zip '*/bin/ffmpeg.exe' '*/bin/ffprobe.exe' -d stage/win64
+          test -f stage/win64/ffmpeg.exe && test -f stage/win64/ffprobe.exe
+
+      - name: macOS arm64 - download martin-riedl build
+        run: |
+          set -euo pipefail
+          # arm64 macOS is published on the snapshot channel only. The redirect
+          # resolves to a pinned /download/macos/arm64/<build-id>/ URL; the
+          # .sha256 files exist only at the resolved URL, not via the redirect.
+          BASE="https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/snapshot"
+          mkdir -p stage/arm64
+          for TOOL in ffmpeg ffprobe; do
+            RESOLVED=$(curl -fsIL -o /dev/null -w '%{url_effective}' "$BASE/$TOOL.zip")
+            echo "Resolved arm64 $TOOL: $RESOLVED"
+            curl -fL --retry 3 -o "mr_$TOOL.zip" "$RESOLVED"
+            curl -fsL -o "mr_$TOOL.zip.sha256" "$RESOLVED.sha256"
+            HASH=$(awk '{print $1}' "mr_$TOOL.zip.sha256" | head -n1)
+            echo "$HASH  mr_$TOOL.zip" | sha256sum -c -
+            unzip -j -o "mr_$TOOL.zip" -d stage/arm64
+          done
+          test -f stage/arm64/ffmpeg && test -f stage/arm64/ffprobe
+
+      - name: macOS x86_64 - download evermeet release build
+        run: |
+          set -euo pipefail
+          mkdir -p stage/x86_64
+          for TOOL in ffmpeg ffprobe; do
+            curl -fL --retry 3 -o "ev_$TOOL.zip" "https://evermeet.cx/ffmpeg/getrelease/$TOOL/zip"
+            unzip -j -o "ev_$TOOL.zip" -d stage/x86_64
+          done
+          test -f stage/x86_64/ffmpeg && test -f stage/x86_64/ffprobe
+
+      - name: Sanity-check formats, architectures and sizes
+        run: |
+          set -euo pipefail
+          check() { # path, expected `file` output fragment
+            file "$1" | grep -q "$2" || { echo "FAIL: $1 is not '$2': $(file "$1")"; exit 1; }
+            SIZE=$(stat -c%s "$1")
+            [ "$SIZE" -gt 10000000 ] || { echo "FAIL: $1 suspiciously small ($SIZE bytes)"; exit 1; }
+            echo "OK: $1 ($SIZE bytes)"
+          }
+          check stage/win64/ffmpeg.exe   "PE32+"
+          check stage/win64/ffprobe.exe  "PE32+"
+          check stage/arm64/ffmpeg       "Mach-O 64-bit.*arm64"
+          check stage/arm64/ffprobe      "Mach-O 64-bit.*arm64"
+          check stage/x86_64/ffmpeg      "Mach-O 64-bit.*x86_64"
+          check stage/x86_64/ffprobe     "Mach-O 64-bit.*x86_64"
+          chmod +x stage/arm64/* stage/x86_64/*
+
+      - name: Repack bundles and generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          (cd stage/win64  && zip -X ../../out/ffmpeg-win64.zip        ffmpeg.exe ffprobe.exe)
+          (cd stage/arm64  && zip -X ../../out/ffmpeg-macos-arm64.zip  ffmpeg ffprobe)
+          (cd stage/x86_64 && zip -X ../../out/ffmpeg-macos-x86_64.zip ffmpeg ffprobe)
+          (cd out && sha256sum *.zip > SHA256SUMS)
+          cat out/SHA256SUMS
+
+      - name: Create release
+        run: |
+          set -euo pipefail
+          NOTES="ffmpeg + ffprobe repacked, binaries unmodified, from:
+
+          - Windows x64: BtbN FFmpeg-Builds, pinned tag \`${{ steps.btbn.outputs.tag }}\`, asset \`$WIN_ASSET\` (https://github.com/BtbN/FFmpeg-Builds)
+          - macOS arm64: https://ffmpeg.martin-riedl.de (snapshot build, checksum-verified, resolved at packaging time)
+          - macOS x86_64: https://evermeet.cx/ffmpeg/ (release build, latest at packaging time)
+
+          FFmpeg is licensed under the GPL; source code: https://ffmpeg.org/download.html and the upstream build repos above.
+
+          Consumed by the Ascynd desktop app, which pins these asset URLs and their SHA-256 checksums. Do not delete or modify this release."
+          gh release create '${{ inputs.release_tag }}' \
+            -R "$GITHUB_REPOSITORY" \
+            --title 'ffmpeg bundle ${{ inputs.release_tag }}' \
+            --notes "$NOTES" \
+            out/ffmpeg-win64.zip out/ffmpeg-macos-arm64.zip out/ffmpeg-macos-x86_64.zip out/SHA256SUMS
